@@ -1,0 +1,846 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <title>LiveBallChat – Live Football Chat</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=DM+Sans:wght@400;500;700&display=swap" rel="stylesheet">
+
+  <!-- Firebase SDK -->
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+    import {
+      getAuth, createUserWithEmailAndPassword, signInWithEmailAndPassword,
+      signOut, onAuthStateChanged, updateProfile
+    } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+    import {
+      getFirestore, collection, addDoc, onSnapshot, query,
+      orderBy, serverTimestamp, doc, updateDoc, getDoc, setDoc, increment
+    } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+    // ⚠️ 여기에 본인의 Firebase 설정을 입력하세요
+    const firebaseConfig = {
+      apiKey: "YOUR_API_KEY",
+      authDomain: "YOUR_PROJECT.firebaseapp.com",
+      projectId: "YOUR_PROJECT_ID",
+      storageBucket: "YOUR_PROJECT.appspot.com",
+      messagingSenderId: "YOUR_SENDER_ID",
+      appId: "YOUR_APP_ID"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const auth = getAuth(app);
+    const db = getFirestore(app);
+
+    // ── 국가 목록 ────────────────────────────────────────────────
+    const COUNTRIES = [
+      {code:"KR",flag:"🇰🇷",name:"대한민국"},
+      {code:"US",flag:"🇺🇸",name:"미국"},
+      {code:"GB",flag:"🇬🇧",name:"영국"},
+      {code:"ES",flag:"🇪🇸",name:"스페인"},
+      {code:"DE",flag:"🇩🇪",name:"독일"},
+      {code:"FR",flag:"🇫🇷",name:"프랑스"},
+      {code:"BR",flag:"🇧🇷",name:"브라질"},
+      {code:"AR",flag:"🇦🇷",name:"아르헨티나"},
+      {code:"PT",flag:"🇵🇹",name:"포르투갈"},
+      {code:"JP",flag:"🇯🇵",name:"일본"},
+      {code:"IT",flag:"🇮🇹",name:"이탈리아"},
+      {code:"NL",flag:"🇳🇱",name:"네덜란드"},
+      {code:"MX",flag:"🇲🇽",name:"멕시코"},
+      {code:"NG",flag:"🇳🇬",name:"나이지리아"},
+      {code:"EG",flag:"🇪🇬",name:"이집트"},
+    ];
+
+    // ── 경기 데이터 (Football-data.org API 예시) ─────────────────
+    // ⚠️ https://www.football-data.org 에서 무료 API Key를 발급받아 입력하세요
+    const FOOTBALL_API_KEY = "YOUR_FOOTBALL_DATA_API_KEY";
+
+    let currentUser = null;
+    let currentMatchId = null;
+    let chatUnsubscribe = null;
+
+    // ── 초기화 ────────────────────────────────────────────────────
+    window.addEventListener("DOMContentLoaded", () => {
+      buildCountrySelect();
+      setupAuthUI();
+      loadMatches();
+      setupNavTabs();
+    });
+
+    // ── 국가 셀렉트 빌드 ──────────────────────────────────────────
+    function buildCountrySelect() {
+      const sel = document.getElementById("register-country");
+      COUNTRIES.forEach(c => {
+        const opt = document.createElement("option");
+        opt.value = c.code;
+        opt.textContent = `${c.flag} ${c.name}`;
+        sel.appendChild(opt);
+      });
+    }
+
+    // ── Auth 상태 감지 ────────────────────────────────────────────
+    function setupAuthUI() {
+      onAuthStateChanged(auth, async (user) => {
+        if (user) {
+          currentUser = user;
+          const snap = await getDoc(doc(db, "users", user.uid));
+          if (snap.exists()) currentUser._country = snap.data().country;
+          document.getElementById("auth-section").classList.add("hidden");
+          document.getElementById("user-bar").classList.remove("hidden");
+          document.getElementById("user-name").textContent = user.displayName || user.email;
+          const flag = COUNTRIES.find(c => c.code === currentUser._country)?.flag || "🌍";
+          document.getElementById("user-flag").textContent = flag;
+          if (currentMatchId) renderChatInput(true);
+        } else {
+          currentUser = null;
+          document.getElementById("auth-section").classList.remove("hidden");
+          document.getElementById("user-bar").classList.add("hidden");
+          if (currentMatchId) renderChatInput(false);
+        }
+      });
+
+      // 탭 전환
+      document.getElementById("tab-login").addEventListener("click", () => switchAuthTab("login"));
+      document.getElementById("tab-register").addEventListener("click", () => switchAuthTab("register"));
+
+      // 로그인
+      document.getElementById("btn-login").addEventListener("click", async () => {
+        const email = document.getElementById("login-email").value.trim();
+        const pw = document.getElementById("login-pw").value;
+        try {
+          await signInWithEmailAndPassword(auth, email, pw);
+          showToast("✅ 로그인 성공!");
+        } catch (e) { showToast("❌ " + e.message, true); }
+      });
+
+      // 회원가입
+      document.getElementById("btn-register").addEventListener("click", async () => {
+        const email = document.getElementById("reg-email").value.trim();
+        const pw = document.getElementById("reg-pw").value;
+        const name = document.getElementById("reg-name").value.trim();
+        const country = document.getElementById("register-country").value;
+        if (!name) return showToast("닉네임을 입력하세요", true);
+        try {
+          const cred = await createUserWithEmailAndPassword(auth, email, pw);
+          await updateProfile(cred.user, { displayName: name });
+          await setDoc(doc(db, "users", cred.user.uid), { country, displayName: name, email });
+          showToast("🎉 가입 완료! 환영합니다!");
+        } catch (e) { showToast("❌ " + e.message, true); }
+      });
+
+      // 로그아웃
+      document.getElementById("btn-logout").addEventListener("click", async () => {
+        await signOut(auth);
+        showToast("로그아웃 되었습니다");
+      });
+    }
+
+    function switchAuthTab(tab) {
+      document.getElementById("form-login").classList.toggle("hidden", tab !== "login");
+      document.getElementById("form-register").classList.toggle("hidden", tab !== "register");
+      document.getElementById("tab-login").classList.toggle("active", tab === "login");
+      document.getElementById("tab-register").classList.toggle("active", tab !== "login");
+    }
+
+    // ── 경기 일정 불러오기 ─────────────────────────────────────────
+    async function loadMatches() {
+      const matchList = document.getElementById("match-list");
+      matchList.innerHTML = `<div class="loading-spinner"></div>`;
+      try {
+        // Premier League (PL), La Liga (PD), Champions League (CL) 등
+        const res = await fetch("https://api.football-data.org/v4/matches?status=SCHEDULED,LIVE,IN_PLAY", {
+          headers: { "X-Auth-Token": FOOTBALL_API_KEY }
+        });
+        const data = await res.json();
+        if (!data.matches || data.matches.length === 0) {
+          matchList.innerHTML = `<p class="empty-msg">현재 예정된 경기가 없습니다.</p>`;
+          return;
+        }
+        matchList.innerHTML = "";
+        data.matches.slice(0, 20).forEach(m => renderMatchCard(m, matchList));
+      } catch (e) {
+        // API Key 미입력 시 샘플 경기 표시
+        matchList.innerHTML = "";
+        getSampleMatches().forEach(m => renderMatchCard(m, matchList));
+      }
+    }
+
+    function getSampleMatches() {
+      return [
+        { id:"sample1", competition:{name:"Premier League"}, homeTeam:{name:"Arsenal", crest:""}, awayTeam:{name:"Chelsea", crest:""}, utcDate: new Date(Date.now()+3600000).toISOString(), status:"SCHEDULED", score:{fullTime:{home:null,away:null}} },
+        { id:"sample2", competition:{name:"La Liga"}, homeTeam:{name:"Real Madrid", crest:""}, awayTeam:{name:"Barcelona", crest:""}, utcDate: new Date(Date.now()+7200000).toISOString(), status:"SCHEDULED", score:{fullTime:{home:null,away:null}} },
+        { id:"sample3", competition:{name:"Champions League"}, homeTeam:{name:"Bayern München", crest:""}, awayTeam:{name:"PSG", crest:""}, utcDate: new Date(Date.now()-1200000).toISOString(), status:"IN_PLAY", score:{fullTime:{home:2,away:1}} },
+        { id:"sample4", competition:{name:"Serie A"}, homeTeam:{name:"Inter Milan", crest:""}, awayTeam:{name:"AC Milan", crest:""}, utcDate: new Date(Date.now()+86400000).toISOString(), status:"SCHEDULED", score:{fullTime:{home:null,away:null}} },
+        { id:"sample5", competition:{name:"Bundesliga"}, homeTeam:{name:"Borussia Dortmund", crest:""}, awayTeam:{name:"RB Leipzig", crest:""}, utcDate: new Date(Date.now()+172800000).toISOString(), status:"SCHEDULED", score:{fullTime:{home:null,away:null}} },
+      ];
+    }
+
+    function renderMatchCard(m, container) {
+      const date = new Date(m.utcDate);
+      const isLive = m.status === "IN_PLAY" || m.status === "LIVE";
+      const card = document.createElement("div");
+      card.className = `match-card ${isLive ? "live" : ""}`;
+      card.dataset.matchId = m.id;
+      card.innerHTML = `
+        <div class="match-league">${m.competition?.name || ""}</div>
+        <div class="match-teams">
+          <span class="team home">${m.homeTeam?.name}</span>
+          <div class="match-score-box">
+            ${isLive
+              ? `<span class="score-live">${m.score?.fullTime?.home ?? 0} – ${m.score?.fullTime?.away ?? 0}</span><span class="live-badge">LIVE</span>`
+              : `<span class="match-time">${date.toLocaleDateString("ko-KR", {month:"short",day:"numeric"})} ${date.toLocaleTimeString("ko-KR",{hour:"2-digit",minute:"2-digit"})}</span>`
+            }
+          </div>
+          <span class="team away">${m.awayTeam?.name}</span>
+        </div>
+        <button class="btn-enter-chat" data-id="${m.id}" data-home="${m.homeTeam?.name}" data-away="${m.awayTeam?.name}">💬 채팅 입장</button>
+      `;
+      card.querySelector(".btn-enter-chat").addEventListener("click", (e) => {
+        const btn = e.currentTarget;
+        openChat(btn.dataset.id, `${btn.dataset.home} vs ${btn.dataset.away}`);
+      });
+      container.appendChild(card);
+    }
+
+    // ── 채팅 열기 ─────────────────────────────────────────────────
+    function openChat(matchId, matchTitle) {
+      currentMatchId = matchId;
+      document.getElementById("matches-section").classList.add("hidden");
+      document.getElementById("chat-section").classList.remove("hidden");
+      document.getElementById("chat-match-title").textContent = matchTitle;
+      document.getElementById("chat-messages").innerHTML = "";
+
+      if (chatUnsubscribe) chatUnsubscribe();
+
+      const q = query(
+        collection(db, "chats", matchId, "messages"),
+        orderBy("createdAt", "asc")
+      );
+      chatUnsubscribe = onSnapshot(q, snap => {
+        snap.docChanges().forEach(change => {
+          if (change.type === "added") {
+            appendMessage(change.doc.id, change.doc.data());
+          }
+        });
+        scrollChatToBottom();
+      });
+
+      renderChatInput(!!currentUser);
+    }
+
+    function renderChatInput(loggedIn) {
+      const area = document.getElementById("chat-input-area");
+      if (loggedIn) {
+        area.innerHTML = `
+          <input id="msg-input" type="text" placeholder="메시지를 입력하세요..." maxlength="200"/>
+          <button id="btn-send">전송</button>
+        `;
+        document.getElementById("btn-send").addEventListener("click", sendMessage);
+        document.getElementById("msg-input").addEventListener("keydown", e => {
+          if (e.key === "Enter") sendMessage();
+        });
+      } else {
+        area.innerHTML = `<p class="login-prompt">💬 채팅에 참여하려면 <a href="#" id="go-login">로그인</a>하세요.</p>`;
+        document.getElementById("go-login").addEventListener("click", (e) => {
+          e.preventDefault();
+          document.getElementById("chat-section").classList.add("hidden");
+          document.getElementById("matches-section").classList.remove("hidden");
+          document.getElementById("nav-schedule").click();
+          // scroll to auth
+          document.getElementById("auth-section").scrollIntoView({behavior:"smooth"});
+        });
+      }
+    }
+
+    async function sendMessage() {
+      const input = document.getElementById("msg-input");
+      const text = input.value.trim();
+      if (!text || !currentUser) return;
+      input.value = "";
+      const snap = await getDoc(doc(db, "users", currentUser.uid));
+      const country = snap.exists() ? snap.data().country : "UN";
+      await addDoc(collection(db, "chats", currentMatchId, "messages"), {
+        text,
+        uid: currentUser.uid,
+        displayName: currentUser.displayName || "익명",
+        country,
+        createdAt: serverTimestamp(),
+        reactions: { "👍":0, "❤️":0, "😂":0, "😮":0, "🔥":0 }
+      });
+    }
+
+    function appendMessage(docId, data) {
+      const box = document.getElementById("chat-messages");
+      const flag = COUNTRIES.find(c => c.code === data.country)?.flag || "🌍";
+      const isMe = currentUser && data.uid === currentUser.uid;
+
+      const div = document.createElement("div");
+      div.className = `chat-msg ${isMe ? "me" : ""}`;
+      div.dataset.docId = docId;
+
+      const totalReactions = Object.values(data.reactions || {}).reduce((a,b)=>a+b,0);
+
+      div.innerHTML = `
+        <div class="msg-meta">
+          <span class="msg-flag">${flag}</span>
+          <span class="msg-name">${data.displayName}</span>
+        </div>
+        <div class="msg-bubble">
+          <span class="msg-text">${escapeHtml(data.text)}</span>
+          <div class="reaction-bar">
+            ${Object.entries(data.reactions || {}).map(([emoji, count]) =>
+              `<button class="reaction-btn" data-emoji="${emoji}" data-docid="${docId}">${emoji} <span>${count}</span></button>`
+            ).join("")}
+          </div>
+        </div>
+      `;
+
+      div.querySelectorAll(".reaction-btn").forEach(btn => {
+        btn.addEventListener("click", () => handleReaction(btn.dataset.docid, btn.dataset.emoji));
+      });
+
+      box.appendChild(div);
+    }
+
+    async function handleReaction(docId, emoji) {
+      if (!currentUser) return showToast("로그인 후 반응을 남길 수 있어요", true);
+      const msgRef = doc(db, "chats", currentMatchId, "messages", docId);
+      await updateDoc(msgRef, { [`reactions.${emoji}`]: increment(1) });
+    }
+
+    // ── 탭 네비게이션 ─────────────────────────────────────────────
+    function setupNavTabs() {
+      document.getElementById("nav-schedule").addEventListener("click", () => {
+        document.getElementById("chat-section").classList.add("hidden");
+        document.getElementById("matches-section").classList.remove("hidden");
+      });
+      document.getElementById("nav-back").addEventListener("click", () => {
+        document.getElementById("chat-section").classList.add("hidden");
+        document.getElementById("matches-section").classList.remove("hidden");
+      });
+      document.getElementById("btn-refresh").addEventListener("click", loadMatches);
+    }
+
+    // ── 유틸 ──────────────────────────────────────────────────────
+    function scrollChatToBottom() {
+      const box = document.getElementById("chat-messages");
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function escapeHtml(str) {
+      return str.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+    }
+
+    function showToast(msg, isError = false) {
+      const t = document.getElementById("toast");
+      t.textContent = msg;
+      t.className = "toast show" + (isError ? " error" : "");
+      setTimeout(() => t.classList.remove("show"), 3000);
+    }
+  </script>
+
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg: #0d0f14;
+      --surface: #161920;
+      --surface2: #1e2230;
+      --border: #2a2e3e;
+      --accent: #00e87a;
+      --accent2: #ff4655;
+      --text: #e8eaf0;
+      --text-dim: #6b7280;
+      --live: #ff4655;
+      --radius: 12px;
+      --font-display: 'Bebas Neue', sans-serif;
+      --font-body: 'DM Sans', sans-serif;
+    }
+
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-body);
+      min-height: 100vh;
+    }
+
+    /* ── HEADER ── */
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 24px;
+      height: 60px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 100;
+    }
+
+    .logo {
+      font-family: var(--font-display);
+      font-size: 1.6rem;
+      letter-spacing: 2px;
+      color: var(--accent);
+    }
+    .logo span { color: var(--accent2); }
+
+    nav a {
+      color: var(--text-dim);
+      text-decoration: none;
+      font-size: 0.85rem;
+      font-weight: 500;
+      cursor: pointer;
+      padding: 6px 12px;
+      border-radius: 6px;
+      transition: all 0.2s;
+    }
+    nav a:hover { background: var(--border); color: var(--text); }
+
+    /* ── USER BAR ── */
+    #user-bar {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 0.88rem;
+    }
+    #user-bar.hidden { display: none; }
+    #btn-logout {
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--text-dim);
+      padding: 4px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.8rem;
+      font-family: var(--font-body);
+      transition: all 0.2s;
+    }
+    #btn-logout:hover { border-color: var(--accent2); color: var(--accent2); }
+
+    /* ── MAIN ── */
+    main { max-width: 900px; margin: 0 auto; padding: 24px 16px; }
+
+    .hidden { display: none !important; }
+
+    /* ── AUTH ── */
+    #auth-section {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px;
+      max-width: 420px;
+      margin: 0 auto 32px;
+    }
+
+    .auth-tabs {
+      display: flex;
+      gap: 4px;
+      margin-bottom: 20px;
+      background: var(--bg);
+      border-radius: 8px;
+      padding: 4px;
+    }
+    .auth-tabs button {
+      flex: 1;
+      background: transparent;
+      border: none;
+      color: var(--text-dim);
+      padding: 8px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-family: var(--font-body);
+      font-weight: 600;
+      font-size: 0.9rem;
+      transition: all 0.2s;
+    }
+    .auth-tabs button.active {
+      background: var(--accent);
+      color: #000;
+    }
+
+    .auth-form { display: flex; flex-direction: column; gap: 12px; }
+    .auth-form input, .auth-form select {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-family: var(--font-body);
+      font-size: 0.9rem;
+      transition: border-color 0.2s;
+    }
+    .auth-form input:focus, .auth-form select:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+    .auth-form select option { background: var(--bg); }
+    .btn-primary {
+      background: var(--accent);
+      color: #000;
+      border: none;
+      padding: 12px;
+      border-radius: 8px;
+      font-weight: 700;
+      font-size: 0.95rem;
+      cursor: pointer;
+      font-family: var(--font-body);
+      transition: opacity 0.2s;
+    }
+    .btn-primary:hover { opacity: 0.85; }
+
+    /* ── MATCHES ── */
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 20px;
+    }
+    .section-title {
+      font-family: var(--font-display);
+      font-size: 1.8rem;
+      letter-spacing: 1px;
+      color: var(--text);
+    }
+    #btn-refresh {
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      color: var(--text-dim);
+      padding: 6px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-family: var(--font-body);
+      font-size: 0.82rem;
+      transition: all 0.2s;
+    }
+    #btn-refresh:hover { border-color: var(--accent); color: var(--accent); }
+
+    #match-list { display: flex; flex-direction: column; gap: 12px; }
+
+    .match-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 20px;
+      transition: border-color 0.2s, transform 0.15s;
+      position: relative;
+    }
+    .match-card:hover { border-color: var(--accent); transform: translateY(-1px); }
+    .match-card.live { border-color: var(--live); }
+    .match-card.live::before {
+      content: '';
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      height: 2px;
+      background: var(--live);
+      border-radius: var(--radius) var(--radius) 0 0;
+    }
+
+    .match-league {
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      color: var(--text-dim);
+      margin-bottom: 10px;
+    }
+
+    .match-teams {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .team {
+      flex: 1;
+      font-weight: 700;
+      font-size: 1rem;
+    }
+    .team.home { text-align: left; }
+    .team.away { text-align: right; }
+
+    .match-score-box { text-align: center; min-width: 90px; }
+    .score-live {
+      font-family: var(--font-display);
+      font-size: 1.5rem;
+      color: var(--live);
+      letter-spacing: 2px;
+      display: block;
+    }
+    .live-badge {
+      display: inline-block;
+      background: var(--live);
+      color: #fff;
+      font-size: 0.65rem;
+      font-weight: 700;
+      letter-spacing: 1px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      animation: pulse 1.5s infinite;
+    }
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.4} }
+
+    .match-time {
+      font-size: 0.82rem;
+      color: var(--text-dim);
+    }
+
+    .btn-enter-chat {
+      width: 100%;
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 9px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-family: var(--font-body);
+      font-weight: 600;
+      font-size: 0.88rem;
+      transition: all 0.2s;
+    }
+    .btn-enter-chat:hover { background: var(--accent); color: #000; border-color: var(--accent); }
+
+    .loading-spinner {
+      width: 36px; height: 36px;
+      border: 3px solid var(--border);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+      margin: 40px auto;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .empty-msg { text-align: center; color: var(--text-dim); padding: 40px 0; }
+
+    /* ── CHAT ── */
+    #chat-section { display: flex; flex-direction: column; }
+    .chat-header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    #nav-back {
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 6px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-family: var(--font-body);
+      font-size: 0.85rem;
+      transition: all 0.2s;
+    }
+    #nav-back:hover { border-color: var(--accent); color: var(--accent); }
+
+    #chat-match-title {
+      font-family: var(--font-display);
+      font-size: 1.4rem;
+      letter-spacing: 1px;
+    }
+
+    #chat-messages {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      height: 440px;
+      overflow-y: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      scroll-behavior: smooth;
+    }
+    #chat-messages::-webkit-scrollbar { width: 4px; }
+    #chat-messages::-webkit-scrollbar-track { background: transparent; }
+    #chat-messages::-webkit-scrollbar-thumb { background: var(--border); border-radius: 2px; }
+
+    .chat-msg {
+      display: flex;
+      flex-direction: column;
+      max-width: 75%;
+      align-self: flex-start;
+    }
+    .chat-msg.me { align-self: flex-end; }
+
+    .msg-meta {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      margin-bottom: 4px;
+      font-size: 0.78rem;
+      color: var(--text-dim);
+    }
+    .chat-msg.me .msg-meta { justify-content: flex-end; }
+    .msg-flag { font-size: 1rem; }
+    .msg-name { font-weight: 600; color: var(--text); }
+
+    .msg-bubble {
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      padding: 10px 14px;
+      border-radius: 0 12px 12px 12px;
+    }
+    .chat-msg.me .msg-bubble {
+      background: #0d3d26;
+      border-color: #1a5c3a;
+      border-radius: 12px 0 12px 12px;
+    }
+    .msg-text { font-size: 0.9rem; line-height: 1.5; word-break: break-word; }
+
+    .reaction-bar {
+      display: flex;
+      gap: 4px;
+      flex-wrap: wrap;
+      margin-top: 8px;
+    }
+    .reaction-btn {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 2px 8px;
+      border-radius: 20px;
+      cursor: pointer;
+      font-size: 0.78rem;
+      transition: all 0.15s;
+      display: flex;
+      align-items: center;
+      gap: 3px;
+    }
+    .reaction-btn:hover { border-color: var(--accent); transform: scale(1.1); }
+    .reaction-btn span { font-size: 0.72rem; color: var(--text-dim); }
+
+    #chat-input-area {
+      display: flex;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    #msg-input {
+      flex: 1;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 12px 16px;
+      border-radius: 10px;
+      font-family: var(--font-body);
+      font-size: 0.9rem;
+    }
+    #msg-input:focus { outline: none; border-color: var(--accent); }
+    #btn-send {
+      background: var(--accent);
+      color: #000;
+      border: none;
+      padding: 12px 20px;
+      border-radius: 10px;
+      font-weight: 700;
+      cursor: pointer;
+      font-family: var(--font-body);
+      transition: opacity 0.2s;
+    }
+    #btn-send:hover { opacity: 0.85; }
+
+    .login-prompt {
+      color: var(--text-dim);
+      font-size: 0.9rem;
+      padding: 12px 0;
+    }
+    .login-prompt a { color: var(--accent); text-decoration: none; font-weight: 600; }
+
+    /* ── TOAST ── */
+    .toast {
+      position: fixed;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%) translateY(20px);
+      background: var(--surface2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 12px 24px;
+      border-radius: 10px;
+      font-size: 0.9rem;
+      font-weight: 500;
+      opacity: 0;
+      transition: all 0.3s;
+      pointer-events: none;
+      z-index: 999;
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+    .toast.error { border-color: var(--live); color: var(--live); }
+
+    /* ── RESPONSIVE ── */
+    @media (max-width: 600px) {
+      .match-teams { flex-direction: column; text-align: center; }
+      .team.home, .team.away { text-align: center; }
+      #chat-messages { height: 300px; }
+    }
+  </style>
+</head>
+<body>
+
+<header>
+  <div class="logo">Live<span>Ball</span>Chat</div>
+  <nav>
+    <a id="nav-schedule">⚽ 경기 일정</a>
+  </nav>
+  <div id="user-bar" class="hidden">
+    <span id="user-flag"></span>
+    <span id="user-name"></span>
+    <button id="btn-logout">로그아웃</button>
+  </div>
+</header>
+
+<main>
+
+  <!-- 회원가입 / 로그인 -->
+  <section id="auth-section">
+    <div class="auth-tabs">
+      <button id="tab-login" class="active" onclick="">로그인</button>
+      <button id="tab-register">회원가입</button>
+    </div>
+
+    <div id="form-login" class="auth-form">
+      <input id="login-email" type="email" placeholder="이메일" />
+      <input id="login-pw" type="password" placeholder="비밀번호" />
+      <button class="btn-primary" id="btn-login">로그인</button>
+    </div>
+
+    <div id="form-register" class="auth-form hidden">
+      <input id="reg-name" type="text" placeholder="닉네임" maxlength="20"/>
+      <input id="reg-email" type="email" placeholder="이메일" />
+      <input id="reg-pw" type="password" placeholder="비밀번호 (6자 이상)" />
+      <select id="register-country">
+        <option value="">🌍 국가 선택</option>
+      </select>
+      <button class="btn-primary" id="btn-register">회원가입</button>
+    </div>
+  </section>
+
+  <!-- 경기 일정 -->
+  <section id="matches-section">
+    <div class="section-header">
+      <h2 class="section-title">⚽ 경기 일정</h2>
+      <button id="btn-refresh">🔄 새로고침</button>
+    </div>
+    <div id="match-list"></div>
+  </section>
+
+  <!-- 채팅 -->
+  <section id="chat-section" class="hidden">
+    <div class="chat-header">
+      <button id="nav-back">← 목록으로</button>
+      <h2 id="chat-match-title"></h2>
+    </div>
+    <div id="chat-messages"></div>
+    <div id="chat-input-area"></div>
+  </section>
+
+</main>
+
+<div class="toast" id="toast"></div>
+
+</body>
+</html>
